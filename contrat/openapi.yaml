@@ -1,0 +1,1243 @@
+openapi: 3.1.0
+
+info:
+  title: MadaPay API
+  version: 1.1.0
+  summary: API de mobile money fictive, fil rouge du cours Web services REST (M2).
+  description: |
+    MadaPay est une API de mobile money **fictive** utilisée comme fil rouge du cours.
+    Le même contrat est implémenté en Node.js, Spring Boot et FastAPI.
+
+    ## Règles métier communes
+
+    - Montants en **Ariary (Ar), entiers** (pas de décimales).
+    - Montant minimal d'un transfert : **100 Ar**.
+    - Plafond de sorties d'argent **par compte et par jour** : **2 000 000 Ar** (transferts et retraits ensemble).
+    - Frais de transfert :
+      - 0 Ar si le montant est inférieur ou égal à 1 000 Ar ;
+      - sinon 1,5 % du montant, arrondi à l'Ar supérieur, avec un minimum de 50 Ar.
+    - Le plafond journalier porte sur la **somme des montants** (frais exclus) des transferts
+      créés dans la journée, pour un même compte source. Un transfert qui porterait le cumul
+      au-dessus du plafond est refusé (422, `PLAFOND_DEPASSE`) ; atteindre exactement le plafond est permis.
+    - Le compte source est débité de `montant + frais` dès la création du transfert.
+      Seul le compte source est modélisé : le crédit du destinataire est hors périmètre.
+    - Un transfert est créé au statut `EN_ATTENTE`, et reste annulable pendant **60 secondes**.
+      Passé ce délai, il devient `REUSSIE` (statut déduit à la lecture).
+    - Numéros de téléphone : format national à 10 chiffres, préfixes 032, 033, 034 ou 038.
+    - Statuts d'un transfert : `EN_ATTENTE`, `REUSSIE`, `ECHOUEE`, `ANNULEE`.
+    - Annulation possible uniquement tant que le transfert est `EN_ATTENTE`.
+
+    ## Retraits chez un agent (mini-projet)
+
+    - Un `CLIENT` crée un retrait depuis **son** compte (`POST /retraits`). Le montant et les frais sont
+      débités à la création, avec les mêmes règles que les transferts (minimum 100 Ar, frais de 1,5 %,
+      plafond journalier commun aux transferts et aux retraits).
+    - L'API renvoie un **code de 6 chiffres**, une seule fois, dans la réponse 201. Le client le donne à l'agent.
+    - Le code est **à usage unique** et **expire 15 minutes** (900 s) après la création. Le délai se règle
+      avec la variable d'environnement `MADAPAY_DELAI_RETRAIT` (en secondes).
+    - Seul un `AGENT` ou un `ADMIN` valide un retrait avec le code (`POST /retraits/validation`).
+    - Un retrait expiré sans validation est **remboursé automatiquement** (montant et frais) : statut `EXPIRE`
+      et transaction `REMBOURSEMENT` dans l'historique.
+    - Après 5 codes inconnus en 60 secondes, un agent reçoit 429 pendant le reste de la minute.
+    - Statuts d'un retrait : `EN_ATTENTE`, `VALIDE`, `EXPIRE`.
+
+    ## Rôles
+
+    | Rôle | Droits |
+    |---|---|
+    | `CLIENT` | Accède uniquement à ses propres comptes, bénéficiaires et transferts |
+    | `AGENT` | Lit tous les comptes, ne modifie aucun bénéficiaire, valide les retraits |
+    | `ADMIN` | Tous les droits |
+
+    ## Conventions
+
+    - Les erreurs suivent le format **RFC 9457** (`application/problem+json`).
+    - Le contrôle de concurrence optimiste utilise `ETag` et `If-Match` (statut 412 en cas de conflit).
+    - La création de transfert exige l'en-tête `Idempotency-Key`.
+    - Les listes sont paginées (`page` à partir de 1, `taille` de 1 à 100, 20 par défaut).
+  contact:
+    name: Équipe pédagogique
+  license:
+    name: Usage pédagogique
+    identifier: CC-BY-NC-4.0
+
+servers:
+  - url: http://localhost:8080
+    description: Environnement local (identique pour les trois stacks)
+
+tags:
+  - name: Authentification
+  - name: Comptes
+  - name: Bénéficiaires
+  - name: Transferts
+  - name: Historique
+  - name: Retraits
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/token:
+    post:
+      tags: [Authentification]
+      operationId: obtenirToken
+      summary: Obtenir un jeton d'accès JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IdentifiantsConnexion'
+            example:
+              telephone: '0341234567'
+              code_pin: '1234'
+      responses:
+        '200':
+          description: Jeton émis
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Jeton'
+        '400':
+          $ref: '#/components/responses/RequeteInvalide'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '429':
+          $ref: '#/components/responses/TropDeRequetes'
+
+  /comptes:
+    get:
+      tags: [Comptes]
+      operationId: listerComptes
+      summary: Lister les comptes
+      description: |
+        Un `CLIENT` obtient uniquement ses propres comptes.
+        Un `AGENT` ou un `ADMIN` obtient tous les comptes, avec filtre possible par téléphone.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Taille'
+        - name: telephone
+          in: query
+          description: Filtre exact sur le numéro de téléphone du titulaire
+          schema:
+            $ref: '#/components/schemas/Telephone'
+      responses:
+        '200':
+          description: Page de comptes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageComptes'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '429':
+          $ref: '#/components/responses/TropDeRequetes'
+
+  /comptes/{compteId}:
+    parameters:
+      - $ref: '#/components/parameters/CompteId'
+    get:
+      tags: [Comptes]
+      operationId: lireCompte
+      summary: Lire un compte
+      responses:
+        '200':
+          description: Compte trouvé
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Compte'
+        '304':
+          description: Non modifié (si `If-None-Match` correspond à l'ETag courant)
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+      parameters:
+        - name: If-None-Match
+          in: header
+          description: ETag déjà détenu par le client, pour une requête conditionnelle
+          schema:
+            type: string
+
+  /comptes/{compteId}/beneficiaires:
+    parameters:
+      - $ref: '#/components/parameters/CompteId'
+    get:
+      tags: [Bénéficiaires]
+      operationId: listerBeneficiaires
+      summary: Lister les bénéficiaires d'un compte
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Taille'
+      responses:
+        '200':
+          description: Page de bénéficiaires
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageBeneficiaires'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+    post:
+      tags: [Bénéficiaires]
+      operationId: creerBeneficiaire
+      summary: Ajouter un bénéficiaire
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BeneficiaireCreation'
+            example:
+              nom: Rakoto Andry
+              telephone: '0331234567'
+      responses:
+        '201':
+          description: Bénéficiaire créé
+          headers:
+            Location:
+              description: URL du bénéficiaire créé
+              schema:
+                type: string
+                format: uri-reference
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Beneficiaire'
+        '400':
+          $ref: '#/components/responses/RequeteInvalide'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+        '409':
+          $ref: '#/components/responses/Conflit'
+        '422':
+          $ref: '#/components/responses/ErreurMetier'
+
+  /comptes/{compteId}/beneficiaires/{beneficiaireId}:
+    parameters:
+      - $ref: '#/components/parameters/CompteId'
+      - $ref: '#/components/parameters/BeneficiaireId'
+    get:
+      tags: [Bénéficiaires]
+      operationId: lireBeneficiaire
+      summary: Lire un bénéficiaire
+      responses:
+        '200':
+          description: Bénéficiaire trouvé
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Beneficiaire'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+    patch:
+      tags: [Bénéficiaires]
+      operationId: modifierBeneficiaire
+      summary: Modifier partiellement un bénéficiaire
+      description: |
+        Mise à jour partielle (`application/merge-patch+json`).
+        Si l'en-tête `If-Match` est fourni, il est vérifié avant la modification (412 en cas d'écart).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: '#/components/schemas/BeneficiaireModification'
+            example:
+              nom: Rakoto Andriamihaja
+      responses:
+        '200':
+          description: Bénéficiaire modifié
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Beneficiaire'
+        '400':
+          $ref: '#/components/responses/RequeteInvalide'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+        '409':
+          $ref: '#/components/responses/Conflit'
+        '412':
+          $ref: '#/components/responses/PreconditionEchouee'
+        '422':
+          $ref: '#/components/responses/ErreurMetier'
+    delete:
+      tags: [Bénéficiaires]
+      operationId: supprimerBeneficiaire
+      summary: Supprimer un bénéficiaire
+      responses:
+        '204':
+          description: Bénéficiaire supprimé
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+
+  /transferts:
+    post:
+      tags: [Transferts]
+      operationId: creerTransfert
+      summary: Initier un transfert
+      description: |
+        L'en-tête `Idempotency-Key` est obligatoire.
+
+        - Première requête avec une clé : le transfert est créé (201).
+        - Même clé et même corps : la réponse d'origine est rejouée, sans nouveau débit
+          (statut 200 et en-tête `Idempotency-Replayed: true`).
+        - Même clé mais corps différent : erreur 409.
+        - Solde insuffisant, plafond journalier dépassé ou montant sous le minimum : erreur 422.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Identifiant unique (UUID conseillé) choisi par le client pour cette opération
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 64
+          example: 7b0f6c52-4d0a-4a52-9a2e-3f1c9a1e8d11
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransfertCreation'
+            example:
+              compte_source_id: 3f2a8c1e-5b7d-4e19-9c3a-6d1f0a2b4c11
+              beneficiaire_id: 9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d
+              montant: 25000
+              motif: Achat de riz
+      responses:
+        '200':
+          description: Requête déjà traitée, réponse d'origine rejouée
+          headers:
+            Idempotency-Replayed:
+              description: Vaut `true` quand la réponse est rejouée
+              schema:
+                type: string
+                enum: ['true']
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfert'
+        '201':
+          description: Transfert créé
+          headers:
+            Location:
+              description: URL du transfert créé
+              schema:
+                type: string
+                format: uri-reference
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfert'
+        '400':
+          $ref: '#/components/responses/RequeteInvalide'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+        '409':
+          $ref: '#/components/responses/Conflit'
+        '422':
+          $ref: '#/components/responses/ErreurMetier'
+        '429':
+          $ref: '#/components/responses/TropDeRequetes'
+
+  /transferts/{transfertId}:
+    parameters:
+      - $ref: '#/components/parameters/TransfertId'
+    get:
+      tags: [Transferts]
+      operationId: lireTransfert
+      summary: Lire un transfert
+      responses:
+        '200':
+          description: Transfert trouvé
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfert'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+
+  /transferts/{transfertId}/annulation:
+    parameters:
+      - $ref: '#/components/parameters/TransfertId'
+    post:
+      tags: [Transferts]
+      operationId: annulerTransfert
+      summary: Annuler un transfert en attente
+      description: |
+        L'annulation est modélisée comme une ressource (action métier).
+        Elle rembourse le montant et les frais au compte source.
+        Si `If-Match` est fourni, il est vérifié avant l'annulation (412 en cas d'écart).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnnulationDemande'
+      responses:
+        '200':
+          description: Transfert annulé
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfert'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+        '409':
+          $ref: '#/components/responses/Conflit'
+        '412':
+          $ref: '#/components/responses/PreconditionEchouee'
+
+  /comptes/{compteId}/transactions:
+    parameters:
+      - $ref: '#/components/parameters/CompteId'
+    get:
+      tags: [Historique]
+      operationId: listerTransactions
+      summary: Historique des transactions d'un compte
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Taille'
+        - name: statut
+          in: query
+          description: Filtre sur le statut du transfert ou du retrait
+          schema:
+            $ref: '#/components/schemas/StatutOperation'
+        - name: du
+          in: query
+          description: Date de début incluse (format AAAA-MM-JJ)
+          schema:
+            type: string
+            format: date
+        - name: au
+          in: query
+          description: Date de fin incluse (format AAAA-MM-JJ)
+          schema:
+            type: string
+            format: date
+        - name: tri
+          in: query
+          description: Champ de tri, préfixé par `-` pour l'ordre décroissant
+          schema:
+            type: string
+            enum: [date, -date, montant, -montant]
+            default: -date
+      responses:
+        '200':
+          description: Page de transactions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageTransactions'
+        '400':
+          $ref: '#/components/responses/RequeteInvalide'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+
+  /retraits:
+    post:
+      tags: [Retraits]
+      operationId: creerRetrait
+      summary: Créer un retrait (le client reçoit un code à usage unique)
+      description: |
+        Un `CLIENT` crée un retrait depuis son propre compte (un `ADMIN` aussi ; un `AGENT` reçoit 403).
+        Le montant et les frais sont débités tout de suite. La réponse 201 contient le `code` à 6 chiffres :
+        c'est la seule réponse qui le contient. Il expire après 15 minutes (`MADAPAY_DELAI_RETRAIT`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetraitCreation'
+            example:
+              compte_id: 3f2a8c1e-5b7d-4e19-9c3a-6d1f0a2b4c11
+              montant: 20000
+      responses:
+        '201':
+          description: Retrait créé, montant et frais débités
+          headers:
+            Location:
+              description: URL du retrait créé
+              schema:
+                type: string
+                format: uri-reference
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetraitCree'
+              example:
+                id: 6c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f
+                compte_id: 3f2a8c1e-5b7d-4e19-9c3a-6d1f0a2b4c11
+                montant: 20000
+                frais: 300
+                total_debite: 20300
+                statut: EN_ATTENTE
+                cree_le: '2026-11-27T10:00:00.000Z'
+                expire_le: '2026-11-27T10:15:00.000Z'
+                code: '482913'
+        '400':
+          $ref: '#/components/responses/RequeteInvalide'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+        '422':
+          description: Solde insuffisant, plafond journalier dépassé ou montant sous le minimum
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Probleme'
+              examples:
+                soldeInsuffisant:
+                  value:
+                    type: https://madapay.example/erreurs/solde-insuffisant
+                    title: Solde insuffisant
+                    status: 422
+                    code: SOLDE_INSUFFISANT
+                    detail: Le solde (5 000 Ar) ne couvre pas le montant et les frais (10 150 Ar).
+                plafondDepasse:
+                  value:
+                    type: https://madapay.example/erreurs/plafond-depasse
+                    title: Plafond journalier dépassé
+                    status: 422
+                    code: PLAFOND_DEPASSE
+                    detail: "Le plafond journalier de 2 000 000 Ar serait dépassé (déjà sorti aujourd'hui, transferts et retraits : 1 500 000 Ar)."
+
+  /retraits/validation:
+    post:
+      tags: [Retraits]
+      operationId: validerRetrait
+      summary: Valider un retrait avec son code (agent)
+      description: |
+        Seul un `AGENT` ou un `ADMIN` valide un retrait. L'agent saisit le code donné par le client : il ne
+        connaît pas l'identifiant du retrait. Le code est envoyé dans le corps et non dans l'URI, pour ne pas
+        apparaître dans les journaux des serveurs. Un code ne sert qu'une fois.
+        Après 5 codes inconnus en 60 secondes, l'agent reçoit 429.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidationRetrait'
+            example:
+              code: '482913'
+      responses:
+        '200':
+          description: Retrait validé, l'agent peut remettre les espèces
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Retrait'
+              example:
+                id: 6c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f
+                compte_id: 3f2a8c1e-5b7d-4e19-9c3a-6d1f0a2b4c11
+                montant: 20000
+                frais: 300
+                total_debite: 20300
+                statut: VALIDE
+                cree_le: '2026-11-27T10:00:00.000Z'
+                expire_le: '2026-11-27T10:15:00.000Z'
+                valide_le: '2026-11-27T10:04:12.000Z'
+                valide_par: 7d8e9f0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a
+        '400':
+          $ref: '#/components/responses/RequeteInvalide'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          description: Aucun retrait ne correspond à ce code
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Probleme'
+              example:
+                type: https://madapay.example/erreurs/code-retrait-inconnu
+                title: Code de retrait inconnu
+                status: 404
+                code: CODE_RETRAIT_INCONNU
+                detail: Aucun retrait ne correspond à ce code.
+        '409':
+          description: Le code existe mais ne peut plus servir (déjà utilisé ou expiré)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Probleme'
+              examples:
+                dejaUtilise:
+                  value:
+                    type: https://madapay.example/erreurs/retrait-deja-valide
+                    title: Code de retrait déjà utilisé
+                    status: 409
+                    code: RETRAIT_DEJA_VALIDE
+                    detail: Ce code de retrait a déjà été utilisé.
+                expire:
+                  value:
+                    type: https://madapay.example/erreurs/retrait-expire
+                    title: Code de retrait expiré
+                    status: 409
+                    code: RETRAIT_EXPIRE
+                    detail: 'Ce code de retrait a expiré (2026-11-27T10:15:00.000Z) : le montant et les frais sont remboursés.'
+        '429':
+          $ref: '#/components/responses/TropDeRequetes'
+
+  /retraits/{retraitId}:
+    parameters:
+      - $ref: '#/components/parameters/RetraitId'
+    get:
+      tags: [Retraits]
+      operationId: lireRetrait
+      summary: Lire un retrait (sans son code)
+      description: |
+        Le titulaire du compte, un `AGENT` ou un `ADMIN` peut lire un retrait. Le code n'est jamais renvoyé ici.
+        Un retrait `EN_ATTENTE` dont le délai est passé est présenté `EXPIRE`.
+      responses:
+        '200':
+          description: Retrait
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Retrait'
+        '401':
+          $ref: '#/components/responses/NonAuthentifie'
+        '403':
+          $ref: '#/components/responses/Interdit'
+        '404':
+          $ref: '#/components/responses/Introuvable'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Jeton obtenu par `POST /auth/token`
+
+  parameters:
+    CompteId:
+      name: compteId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    BeneficiaireId:
+      name: beneficiaireId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RetraitId:
+      name: retraitId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    TransfertId:
+      name: transfertId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Page:
+      name: page
+      in: query
+      description: Numéro de page, à partir de 1
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    Taille:
+      name: taille
+      in: query
+      description: Nombre d'éléments par page
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: ETag attendu de la ressource, pour le contrôle de concurrence optimiste
+      schema:
+        type: string
+
+  headers:
+    ETag:
+      description: Version de la ressource (validateur fort ou faible)
+      schema:
+        type: string
+      example: '"v3"'
+
+  responses:
+    RequeteInvalide:
+      description: Requête mal formée ou champs invalides
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Probleme'
+          example:
+            type: https://madapay.example/erreurs/validation
+            title: Requête invalide
+            status: 400
+            detail: Un ou plusieurs champs sont invalides.
+            code: VALIDATION
+            erreurs:
+              - champ: telephone
+                message: Le numéro doit comporter 10 chiffres et commencer par 032, 033, 034 ou 038.
+    NonAuthentifie:
+      description: Jeton absent, invalide ou expiré
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+          example: Bearer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Probleme'
+          example:
+            type: https://madapay.example/erreurs/non-authentifie
+            title: Non authentifié
+            status: 401
+            code: NON_AUTHENTIFIE
+    Interdit:
+      description: Rôle ou propriétaire insuffisant pour cette opération
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Probleme'
+          example:
+            type: https://madapay.example/erreurs/interdit
+            title: Accès interdit
+            status: 403
+            code: INTERDIT
+    Introuvable:
+      description: Ressource inexistante
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Probleme'
+          example:
+            type: https://madapay.example/erreurs/introuvable
+            title: Ressource introuvable
+            status: 404
+            code: INTROUVABLE
+    Conflit:
+      description: Conflit avec l'état actuel de la ressource ou de l'opération
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Probleme'
+          example:
+            type: https://madapay.example/erreurs/conflit
+            title: Conflit
+            status: 409
+            detail: La clé d'idempotence a déjà servi avec un corps différent.
+            code: IDEMPOTENCE_CONFLIT
+    PreconditionEchouee:
+      description: L'en-tête `If-Match` ne correspond pas à la version courante
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Probleme'
+          example:
+            type: https://madapay.example/erreurs/precondition
+            title: Précondition échouée
+            status: 412
+            code: VERSION_OBSOLETE
+    ErreurMetier:
+      description: Requête valide mais refusée par une règle métier
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Probleme'
+          example:
+            type: https://madapay.example/erreurs/solde-insuffisant
+            title: Solde insuffisant
+            status: 422
+            detail: Le solde (10 000 Ar) ne couvre pas le montant et les frais (25 375 Ar).
+            code: SOLDE_INSUFFISANT
+    TropDeRequetes:
+      description: Limite de débit dépassée
+      headers:
+        Retry-After:
+          description: Délai d'attente conseillé, en secondes
+          schema:
+            type: integer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Probleme'
+          example:
+            type: https://madapay.example/erreurs/limite-debit
+            title: Trop de requêtes
+            status: 429
+            code: LIMITE_DEBIT
+
+  schemas:
+    Telephone:
+      type: string
+      pattern: '^03[2348][0-9]{7}$'
+      description: Numéro national à 10 chiffres (préfixes 032, 033, 034, 038)
+      example: '0341234567'
+
+    Montant:
+      type: integer
+      minimum: 0
+      description: Montant en Ariary, sans décimales
+      example: 25000
+
+    StatutTransfert:
+      type: string
+      enum: [EN_ATTENTE, REUSSIE, ECHOUEE, ANNULEE]
+
+    StatutRetrait:
+      type: string
+      enum: [EN_ATTENTE, VALIDE, EXPIRE]
+
+    StatutOperation:
+      type: string
+      description: Statut du transfert ou du retrait auquel la transaction se rattache
+      enum: [EN_ATTENTE, REUSSIE, ECHOUEE, ANNULEE, VALIDE, EXPIRE]
+
+    Role:
+      type: string
+      enum: [CLIENT, AGENT, ADMIN]
+
+    IdentifiantsConnexion:
+      type: object
+      required: [telephone, code_pin]
+      additionalProperties: false
+      properties:
+        telephone:
+          $ref: '#/components/schemas/Telephone'
+        code_pin:
+          type: string
+          pattern: '^[0-9]{4}$'
+          writeOnly: true
+
+    Jeton:
+      type: object
+      required: [access_token, token_type, expires_in, role]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          enum: [Bearer]
+        expires_in:
+          type: integer
+          description: Durée de validité en secondes
+          example: 3600
+        role:
+          $ref: '#/components/schemas/Role'
+
+    Compte:
+      type: object
+      required: [id, telephone, titulaire, solde, plafond_journalier, cree_le]
+      properties:
+        id:
+          type: string
+          format: uuid
+        telephone:
+          $ref: '#/components/schemas/Telephone'
+        titulaire:
+          type: string
+          example: Rasoa Ravelo
+        solde:
+          $ref: '#/components/schemas/Montant'
+        plafond_journalier:
+          $ref: '#/components/schemas/Montant'
+        cree_le:
+          type: string
+          format: date-time
+
+    Beneficiaire:
+      type: object
+      required: [id, compte_id, nom, telephone, cree_le]
+      properties:
+        id:
+          type: string
+          format: uuid
+        compte_id:
+          type: string
+          format: uuid
+        nom:
+          type: string
+          minLength: 2
+          maxLength: 80
+        telephone:
+          $ref: '#/components/schemas/Telephone'
+        cree_le:
+          type: string
+          format: date-time
+
+    BeneficiaireCreation:
+      type: object
+      required: [nom, telephone]
+      additionalProperties: false
+      properties:
+        nom:
+          type: string
+          minLength: 2
+          maxLength: 80
+        telephone:
+          $ref: '#/components/schemas/Telephone'
+
+    BeneficiaireModification:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        nom:
+          type: string
+          minLength: 2
+          maxLength: 80
+        telephone:
+          $ref: '#/components/schemas/Telephone'
+
+    TransfertCreation:
+      type: object
+      required: [compte_source_id, beneficiaire_id, montant]
+      additionalProperties: false
+      properties:
+        compte_source_id:
+          type: string
+          format: uuid
+        beneficiaire_id:
+          type: string
+          format: uuid
+        montant:
+          type: integer
+          minimum: 1
+          description: |
+            Montant à transmettre au destinataire, en Ariary (entier strictement positif).
+            Le minimum métier de 100 Ar est contrôlé par une règle : sous ce seuil,
+            la réponse est 422 (`MONTANT_TROP_FAIBLE`), et non 400.
+        motif:
+          type: string
+          maxLength: 140
+
+    Transfert:
+      type: object
+      required: [id, compte_source_id, beneficiaire_id, montant, frais, total_debite, statut, cree_le]
+      properties:
+        id:
+          type: string
+          format: uuid
+        compte_source_id:
+          type: string
+          format: uuid
+        beneficiaire_id:
+          type: string
+          format: uuid
+        montant:
+          $ref: '#/components/schemas/Montant'
+        frais:
+          $ref: '#/components/schemas/Montant'
+        total_debite:
+          $ref: '#/components/schemas/Montant'
+        motif:
+          type: string
+        statut:
+          $ref: '#/components/schemas/StatutTransfert'
+        cree_le:
+          type: string
+          format: date-time
+        mis_a_jour_le:
+          type: string
+          format: date-time
+      example:
+        id: c4d5e6f7-0a1b-4c2d-8e3f-5a6b7c8d9e0f
+        compte_source_id: 3f2a8c1e-5b7d-4e19-9c3a-6d1f0a2b4c11
+        beneficiaire_id: 9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d
+        montant: 25000
+        frais: 375
+        total_debite: 25375
+        motif: Achat de riz
+        statut: EN_ATTENTE
+        cree_le: '2026-11-12T08:30:00Z'
+
+    AnnulationDemande:
+      type: object
+      additionalProperties: false
+      properties:
+        raison:
+          type: string
+          maxLength: 140
+
+    Transaction:
+      type: object
+      description: Une transaction porte soit `transfert_id`, soit `retrait_id`.
+      required: [id, compte_id, type, montant, statut, date]
+      properties:
+        id:
+          type: string
+          format: uuid
+        compte_id:
+          type: string
+          format: uuid
+        transfert_id:
+          type: string
+          format: uuid
+        retrait_id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [DEBIT, CREDIT, FRAIS, REMBOURSEMENT, RETRAIT]
+        montant:
+          $ref: '#/components/schemas/Montant'
+        statut:
+          $ref: '#/components/schemas/StatutOperation'
+        date:
+          type: string
+          format: date-time
+
+    RetraitCreation:
+      type: object
+      required: [compte_id, montant]
+      additionalProperties: false
+      properties:
+        compte_id:
+          type: string
+          format: uuid
+        montant:
+          type: integer
+          minimum: 1
+          description: |
+            Montant remis en espèces, en Ariary. Sous 100 Ar : 422 `MONTANT_TROP_FAIBLE`.
+
+    Retrait:
+      type: object
+      required: [id, compte_id, montant, frais, total_debite, statut, cree_le, expire_le]
+      properties:
+        id:
+          type: string
+          format: uuid
+        compte_id:
+          type: string
+          format: uuid
+        montant:
+          $ref: '#/components/schemas/Montant'
+        frais:
+          $ref: '#/components/schemas/Montant'
+        total_debite:
+          $ref: '#/components/schemas/Montant'
+        statut:
+          $ref: '#/components/schemas/StatutRetrait'
+        cree_le:
+          type: string
+          format: date-time
+        expire_le:
+          type: string
+          format: date-time
+          description: Date limite de validation (création + 15 minutes par défaut)
+        valide_le:
+          type: string
+          format: date-time
+        valide_par:
+          type: string
+          format: uuid
+          description: Compte de l'agent (ou de l'admin) qui a validé
+
+    RetraitCree:
+      description: Retrait tel que renvoyé à sa création, avec le code (seule réponse qui le contient)
+      allOf:
+        - $ref: '#/components/schemas/Retrait'
+        - type: object
+          required: [code]
+          properties:
+            code:
+              type: string
+              pattern: '^[0-9]{6}$'
+              description: Code à usage unique, à donner à l'agent
+
+    ValidationRetrait:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          pattern: '^[0-9]{6}$'
+
+    PageInfo:
+      type: object
+      required: [page, taille, total]
+      properties:
+        page:
+          type: integer
+          minimum: 1
+        taille:
+          type: integer
+          minimum: 1
+        total:
+          type: integer
+          minimum: 0
+          description: Nombre total d'éléments, toutes pages confondues
+
+    PageComptes:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [elements]
+          properties:
+            elements:
+              type: array
+              items:
+                $ref: '#/components/schemas/Compte'
+
+    PageBeneficiaires:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [elements]
+          properties:
+            elements:
+              type: array
+              items:
+                $ref: '#/components/schemas/Beneficiaire'
+
+    PageTransactions:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [elements]
+          properties:
+            elements:
+              type: array
+              items:
+                $ref: '#/components/schemas/Transaction'
+
+    Probleme:
+      type: object
+      description: Détail d'erreur au format RFC 9457 (`application/problem+json`)
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        code:
+          type: string
+          description: Code d'erreur stable, utilisé par les tests de conformité
+          enum:
+            - VALIDATION
+            - NON_AUTHENTIFIE
+            - INTERDIT
+            - INTROUVABLE
+            - CONFLIT
+            - IDEMPOTENCE_CONFLIT
+            - VERSION_OBSOLETE
+            - SOLDE_INSUFFISANT
+            - PLAFOND_DEPASSE
+            - MONTANT_TROP_FAIBLE
+            - TRANSFERT_NON_ANNULABLE
+            - LIMITE_DEBIT
+            - CODE_RETRAIT_INCONNU
+            - RETRAIT_DEJA_VALIDE
+            - RETRAIT_EXPIRE
+            - ERREUR_INTERNE
+        erreurs:
+          type: array
+          description: Détail par champ, pour les erreurs de validation
+          items:
+            type: object
+            required: [champ, message]
+            properties:
+              champ:
+                type: string
+              message:
+                type: string

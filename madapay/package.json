@@ -1,0 +1,20 @@
+{
+  "name": "madapay",
+  "version": "1.0.0",
+  "description": "API MadaPay (TP1 à TP4) : comptes, bénéficiaires, transferts, historique, sécurité, PostgreSQL",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "jest"
+  },
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "jest": "^30.5.2"
+  }
+}

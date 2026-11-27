@@ -1,0 +1,37 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: madapay
+      POSTGRES_USER: madapay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD manquant dans .env}
+    volumes:
+      - donnees-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U madapay -d madapay"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: .
+    init: true
+    ports:
+      - "8080:8080"
+    environment:
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET manquant dans .env}
+      PGHOST: db
+      PGDATABASE: madapay
+      PGUSER: madapay
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD manquant dans .env}
+      MADAPAY_SEED: /contrat/seed.json
+      MADAPAY_DELAI_RETRAIT: ${MADAPAY_DELAI_RETRAIT:-900}
+    volumes:
+      - ../contrat/seed.json:/contrat/seed.json:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: on-failure
+
+volumes:
+  donnees-postgres:
